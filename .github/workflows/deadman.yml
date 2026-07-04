@@ -1,0 +1,44 @@
+name: ghost-deadman
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch: {}
+concurrency:
+  group: deadman
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe box + gateway, alert on failure
+        env:
+          BOX_SSH_KEY: ${{ secrets.BOX_SSH_KEY }}
+          BOX_HOST: ${{ secrets.BOX_HOST }}
+          BOX_USER: ${{ secrets.BOX_USER }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: |
+          set -uo pipefail
+          install -m 600 /dev/null key
+          printf '%s\n' "$BOX_SSH_KEY" > key
+          REACHED=0; OUT=""
+          for i in 1 2 3; do
+            if OUT=$(ssh -i key -o StrictHostKeyChecking=no -o ConnectTimeout=25 -o BatchMode=yes "$BOX_USER@$BOX_HOST" 2>/dev/null); then
+              REACHED=1; break
+            fi
+            sleep 15
+          done
+          echo "reached=$REACHED out=[$OUT]"
+          MSG=""
+          if [ "$REACHED" = 0 ]; then
+            MSG="🔴 Ghost BOX UNREACHABLE (SSH failed 3x) — likely VM/network down. GitHub external watcher raised this; the box-local watchdog can't (box is dead). Check Oracle console: 141.147.78.37"
+          elif echo "$OUT" | grep -q GATEWAY_DOWN; then
+            MSG="🔴 Ghost box is UP but GATEWAY is DOWN and didn't self-heal. External watcher flag."
+          fi
+          if [ -n "$MSG" ]; then
+            curl -s --max-time 20 "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TG_CHAT}" --data-urlencode "text=${MSG}" >/dev/null || true
+            echo "ALERT SENT"; rm -f key; exit 1
+          fi
+          rm -f key; echo "healthy"
